@@ -57,7 +57,7 @@ bun install    # also downloads the Chrome builds used for scraping (~330 MB)
 bin/yt
 ```
 
-`yt-fetch` scans your browsers automatically and picks the best signed-in session. No configuration needed.
+`yt-fetch` scans your browsers automatically and picks the likeliest session. No configuration needed. The ranking uses browser type, how recently the cookies changed and their size; it can't tell beforehand whether a session is signed in, so if the pick isn't, choose another with `-i` or `-b`.
 
 ### Windows
 
@@ -78,23 +78,23 @@ Windows has no shebang equivalent, so prefix with `bun`. To create a plain `yt` 
 
 ## Features
 
-- **Zero configuration** — detects your installed browsers and profiles, picks the best signed-in session automatically
-- **Fully local** — cookies are decrypted on your machine using the same OS credential store that already protects them; nothing leaves your machine
+- **Zero configuration** — detects your installed browsers and profiles and picks a session automatically
+- **Fully local** — cookies are decrypted on your machine using the same OS credential store that already protects them, and are sent only to YouTube
   - Firefox: cookies are stored in plaintext — no keyring, no prompt
-  - Chrome, Edge, Brave, Opera: decrypted via macOS Keychain, Linux libsecret/KWallet, or Windows DPAPI
+  - Chrome, Chromium, Edge, Brave, Opera: decrypted via macOS Keychain, Linux libsecret/KWallet, or Windows DPAPI
 - **Multiple output formats** — human-readable (default), JSON, YAML
 - **Interactive session picker** — `-i` to choose which browser profile to use
-- **Debug tooling** — `--dry-run` verifies cookie extraction without opening a browser; `--debug` shows every stage of the pipeline
+- **Debug tooling** — `--dry-run` verifies cookie extraction without opening a browser; `--debug` shows every stage of the pipeline, with cookie values redacted
 
 ## Platform Notes
 
 ### macOS
 
-All browsers work. You may see one or two Keychain prompts when using Chrome, Edge, Brave, or Opera — click **Allow** or **Always Allow** on each.
+All supported browsers work. You may see one or two Keychain prompts when using Chrome, Chromium, Edge, Brave, or Opera — click **Allow** or **Always Allow** on each.
 
 ### Linux
 
-All browsers work. Chrome-based browsers read their decryption key from whichever secret store was active when you first launched that browser:
+All supported browsers work. Chrome-based browsers read their decryption key from whichever secret store was active when you first launched that browser:
 
 - **GNOME Keyring** (libsecret) — queried automatically, no prompt
 - **KWallet** — queried automatically via `kwallet-query`
@@ -111,9 +111,9 @@ Firefox always stores cookies in plaintext and needs no keyring at all.
 Chrome 127+ and Edge 127+ switched to **app-bound (v20) cookie encryption**, where the AES key is held by an OS elevation service (`IElevator` COM) that only the browser process itself can call. There is no practical way to decrypt these cookies from outside the browser.
 
 ```
-  ✔  21 v20
+  ✖  21 v20
   ⚠  All cookies use v20 app-bound encryption (Chrome/Edge 130+ blocks offline decryption)
-     → Use Firefox instead:  bun .\bin\yt -b firefox
+     → Use Firefox instead:  bun ./bin/yt -b firefox
 ```
 
 **Workaround:** Use Firefox on Windows. Firefox stores cookies in plaintext — no encryption, no keyring, no elevation service.
@@ -128,12 +128,11 @@ WSL is Microsoft's compatibility layer that lets you run Linux tools directly on
 
 #### Reading cookies
 
-Cookie extraction works for all browsers found, subject to the same encryption rules as Windows native. In practice:
+Windows-side browsers are all found, but only Firefox cookies can be read from WSL. Chromium-based browsers protect their key with Windows DPAPI, which `yt-fetch` can only use when running natively on Windows.
 
-- **Windows Firefox** (found via `/mnt/c`): cookies extracted cleanly — recommended
-- **Windows Opera** (found via `/mnt/c`): cookies extracted cleanly
-- **Windows Chrome/Edge** (found via `/mnt/c`): v20 encryption — cannot decrypt, use Firefox instead
-- **WSL-native Firefox** (installed inside WSL): works, cookies at `~/.mozilla/firefox/`
+- **Windows Firefox** (found via `/mnt/c`): works — recommended
+- **Windows Chrome/Edge/Brave/Opera** (found via `/mnt/c`): cannot decrypt from WSL
+- **Browsers installed inside WSL**: handled like any other Linux browser
 
 #### Launching the headless browser
 
@@ -190,10 +189,13 @@ bin/yt -n 20                  # stop after 20 videos
 | Browser | macOS | Linux | Windows | WSL |
 |---|:---:|:---:|:---:|:---:|
 | Firefox | ✅ | ✅ | ✅ | ✅ |
-| Opera | ✅ | ✅ | ✅ | ✅ via `/mnt/c` |
+| Opera | ✅ | ✅ | ✅ | ❌ DPAPI |
 | Chrome / Brave | ✅ | ✅ | ❌ v20 | ❌ v20 |
+| Chromium | ✅ | ✅ | untested | ❌ DPAPI |
 | Edge | ✅ | ✅ | ❌ v20 | ❌ v20 |
 | Safari | 🚧 planned | — | — | — |
+
+The WSL column is about Windows-side profiles; browsers installed inside WSL follow the Linux column.
 
 **v20** = Chrome/Edge 127+ app-bound encryption — cannot be decrypted outside the browser process. Use Firefox instead.
 
@@ -205,15 +207,16 @@ bin/yt -n 20                  # stop after 20 videos
 4. **Scrape** — navigate to `youtube.com/feed/history`, scroll through the page to load the full list, and extract video titles, channels, durations, and URLs from the DOM
 5. **Output** — print results in the requested format and close the browser
 
-No Google APIs. No tokens. No network requests beyond YouTube itself.
+No Google APIs. No tokens. No network requests beyond loading YouTube itself.
 
 ## Privacy & Security
 
 All processing is local:
 
-- **Cookies never leave your machine.** They are read from your browser's on-disk database and decrypted using the same OS credential store that already protects them (macOS Keychain, Linux libsecret/KWallet, Windows DPAPI).
+- **Cookies are only sent to YouTube.** They are read from your browser's on-disk database (through a private temporary copy when needed, deleted afterwards) and decrypted using the same OS credential store that already protects them (macOS Keychain, Linux libsecret/KWallet, Windows DPAPI).
 - **The headless browser session is isolated.** It runs in a blank, temporary profile — completely separate from your normal browser. It cannot access your real browsing history, saved passwords, extensions, or other sessions. It opens, loads your history page, and closes.
-- **No external services.** The only outbound network traffic is the headless browser loading `youtube.com`.
+- **No external services.** At run time the only traffic is the headless browser loading `youtube.com` and what that page itself requests.
+- **Diagnostics can be personal.** If loading the history fails, a screenshot (`yt-history-error-*.png`) is saved to the current directory and may show your account and history.
 
 ## Requirements
 
@@ -236,14 +239,14 @@ Enable full pipeline debug output:
 bin/yt --debug
 ```
 
-When filing issues, include OS + version, browser + version, profile path, and the output of `--debug`.
+When filing issues, include OS + version, browser + version, profile path, and the output of `--debug`. Cookie values are redacted, but it does show your user name in paths and text from your history, so read it over before posting.
 
 ## Older macOS (Big Sur & Monterey)
 
 Bun officially supports macOS 13+, but many users on **Big Sur (11)** and **Monterey (12)** can run it using the included **ICU compatibility shim** (`scripts/install-bun-shim.sh`):
 
 ```bash
-bun run patch-bun-on-legacy-macos
+bash scripts/install-bun-shim.sh   # not `bun run`: Bun cannot start until patched
 ```
 
 With the shim in place, `bun` works — cookie extraction and `--dry-run` work for all supported browser sessions:
