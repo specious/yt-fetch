@@ -158,6 +158,160 @@ function wslLaunchFailed(chromeErr, ffErr, firefoxPath) {
   process.exit(1)
 }
 
+// Every element type that can wrap a history entry.
+const RENDERER_SEL = [
+  'ytd-video-renderer',
+  'ytd-history-entry-renderer',
+  'ytd-compact-video-renderer',
+  'ytd-grid-video-renderer',
+  'ytd-reel-item-renderer',
+  'ytd-playlist-video-renderer',
+  'yt-lockup-view-model', // new component system (2024+), most history entries
+].join(', ')
+
+// Runs inside the page, so it must not reference anything from this module.
+function extractVideos(rendererSelector) {
+  const seen  = new Map()
+
+  // YouTube video ID: exactly 11 base64url characters
+  const YT_ID_RE = /^[a-zA-Z0-9_-]{11}$/
+
+  // Helper: extract a clean videoId from a URL, or null
+  function extractId(href) {
+    try {
+      const u = new URL(href)
+      const v = u.searchParams.get('v')
+        || u.pathname.match(/\/shorts\/([a-zA-Z0-9_-]{11})/)?.[1]
+      return v && YT_ID_RE.test(v) ? v : null
+    } catch { return null }
+  }
+
+  //
+  // How YouTube history page DOM extraction works
+  // ─────────────────────────────────────────────
+  //
+  // YouTube renders the history feed using Web Components — custom HTML elements
+  // whose tag names start with "ytd-" (legacy) or "yt-" (new component system).
+  // Each video in the history is wrapped in one of these renderer elements, which
+  // act as self-contained components with their own scoped styles and structure.
+  //
+  // As of 2024/2025, two renderer families coexist on the history page:
+  //
+  //   yt-lockup-view-model          ~95% of entries (new system)
+  //   ytd-video-renderer            ~5% of entries (legacy, used for films/shorts)
+  //
+  // We iterate over renderer elements rather than scanning all links on the page.
+  // This is critical: the page also contains sidebar links, related-video panels,
+  // and navigation links — all with /watch?v= URLs — that would pollute results
+  // and win the de-duplication race if we scanned links directly.
+  //
+  // De-duplication: the `seen` Map keyed on videoId prevents the same video from
+  // being added twice. The first occurrence (topmost in DOM = most recently watched)
+  // wins. YouTube IDs are always exactly 11 base64url characters ([A-Za-z0-9_-]{11});
+  // we validate this to reject shelf/section header links that aren't real videos.
+  //
+  // yt-lockup-view-model structure:
+  //
+  //   <yt-lockup-view-model>
+  //     <a class="ytLockupViewModelContentImage">          ← thumbnail link
+  //       <div class="ytBadgeShapeText">16:00</div>        ← duration badge
+  //     </a>
+  //     <yt-lockup-metadata-view-model>
+  //       <h3 class="ytLockupMetadataViewModelHeadingReset">
+  //         <a class="ytLockupMetadataViewModelTitle" href="/watch?v=...">
+  //           <span class="ytAttributedStringHost...">Title text</span>
+  //         </a>
+  //       </h3>
+  //       <yt-content-metadata-view-model>
+  //         <span class="ytContentMetadataViewModelMetadataText">Channel</span>
+  //         <span class="ytContentMetadataViewModelMetadataText">213K views</span>
+  //       </yt-content-metadata-view-model>
+  //     </yt-lockup-metadata-view-model>
+  //   </yt-lockup-view-model>
+  //
+  // Legacy ytd-video-renderer structure (films, some Shorts):
+  //
+  //   <ytd-video-renderer>
+  //     <ytd-thumbnail>
+  //       <ytd-thumbnail-overlay-time-status-renderer>
+  //         <span id="text">1:46:52</span>                 ← duration
+  //       </ytd-thumbnail-overlay-time-status-renderer>
+  //     </ytd-thumbnail>
+  //     <a id="video-title" href="/watch?v=...">Title</a>
+  //     <ytd-channel-name>
+  //       <yt-formatted-string id="text">Channel</yt-formatted-string>
+  //     </ytd-channel-name>
+  //     <div id="metadata-line">
+  //       <span class="inline-metadata-item">27K views</span>
+  //     </div>
+  //   </ytd-video-renderer>
+  //
+  for (const renderer of document.querySelectorAll(rendererSelector)) {
+    const isLockup = renderer.tagName.toLowerCase() === 'yt-lockup-view-model'
+
+    let link, title, channel, duration = '', views = ''
+
+    if (isLockup) {
+      //
+      // yt-lockup-view-model — YouTube's new component system (2024+)
+      //
+      // Class names are the current camelCase ones.
+      //
+      //   title:    h3.ytLockupMetadataViewModelHeadingReset
+      //   watchURL: a.ytLockupMetadataViewModelTitle[href]
+      //   duration: div.ytBadgeShapeText  ("16:00", "SHORTS")
+      //   channel:  span.ytContentMetadataViewModelMetadataText  [0]
+      //   views:    span.ytContentMetadataViewModelMetadataText  [1]
+      //
+      link  = renderer.querySelector('a.ytLockupMetadataViewModelTitle[href]')
+      title = renderer.querySelector('h3.ytLockupMetadataViewModelHeadingReset')
+        ?.textContent?.trim() ?? ''
+
+      const rawDur = renderer.querySelector('div.ytBadgeShapeText')
+        ?.textContent?.trim() ?? ''
+      if (rawDur && rawDur !== 'SHORTS') duration = rawDur
+
+      const spans = renderer.querySelectorAll('span.ytContentMetadataViewModelMetadataText')
+      channel = spans[0]?.textContent?.trim() ?? ''
+      views   = spans[1]?.textContent?.trim() ?? ''
+
+    } else {
+      //
+      // Legacy ytd-* renderers — films and some Shorts still use these
+      // Confirmed selectors from DOM diagnostic
+      //
+      link    = renderer.querySelector('a#video-title[href]')
+      title   = link?.textContent?.trim() ?? ''
+      channel = renderer.querySelector('ytd-channel-name yt-formatted-string#text')
+        ?.textContent?.trim() ?? ''
+
+      const raw = renderer
+        .querySelector('ytd-thumbnail-overlay-time-status-renderer span#text')
+        ?.textContent?.trim() ?? ''
+      if (raw && raw !== 'SHORTS') duration = raw
+
+      views = renderer.querySelector('span.inline-metadata-item')
+        ?.textContent?.trim() ?? ''
+    }
+
+    if (!link || !title) continue
+
+    const videoId = extractId(link.href)
+    if (!videoId || seen.has(videoId)) continue
+
+    const isShort = new URL(link.href).pathname.startsWith('/shorts/')
+      || (!duration && renderer.querySelector('div.ytBadgeShapeText')
+          ?.textContent?.trim() === 'SHORTS')
+
+    seen.set(videoId, {
+      videoId, title, channel, duration, views, isShort,
+      url: isShort ? `https://www.youtube.com/shorts/${videoId}` : link.href,
+    })
+  }
+
+  return [...seen.values()]
+}
+
 export async function scrapeHistory(cookies, opts = {}) {
   const { maxVideos = null, debug = false } = opts
 
@@ -246,7 +400,7 @@ export async function scrapeHistory(cookies, opts = {}) {
     logOk(`${injected} cookies injected${rejected > 0 ? `  ${dim('(' + rejected + ' rejected)')}` : ''}`)
 
     if (debug) {
-      const seen = await context.cookies([HISTORY_URL])
+      const seen = await context.cookies()
       console.log(`  ${dim('│')}  ${dim('Cookies visible to browser:')}`)
       console.log(`  ${dim('│')}  ${c.ansi256(252)(seen.map(ck => ck.name).sort().join(dim(', ')))}`)
     }
@@ -291,28 +445,19 @@ export async function scrapeHistory(cookies, opts = {}) {
     //
     // The history feed renders ~10-15 items initially, then appends more as
     // the user scrolls. We scroll to the bottom repeatedly, waiting for the
-    // DOM to settle between each pass, stopping when two consecutive scrolls
-    // produce no new renderer elements or when maxVideos have been loaded.
+    // DOM to settle between each pass, stopping when SCROLL_STALL consecutive
+    // scrolls produce no new renderer elements or maxVideos videos have loaded.
     //
-    const RENDERER_COUNT_SEL = [
-      'ytd-video-renderer',
-      'ytd-history-entry-renderer',
-      'ytd-compact-video-renderer',
-      'ytd-grid-video-renderer',
-      'ytd-reel-item-renderer',
-      'ytd-playlist-video-renderer',
-      'yt-lockup-view-model',
-    ].join(', ')
-
     let prevCount = 0, stalls = 0, scrollPass = 0
 
     while (stalls < SCROLL_STALL) {
       const count = await page.evaluate(
         sel => document.querySelectorAll(sel).length,
-        RENDERER_COUNT_SEL
+        RENDERER_SEL
       )
 
-      if (maxVideos != null && count >= maxVideos) break
+      // Element count includes repeats and non-videos, so ask the extractor.
+      if (maxVideos != null && (await page.evaluate(extractVideos, RENDERER_SEL)).length >= maxVideos) break
 
       if (count > prevCount) {
         log(`Scrolling  ${dim(`${count} items so far…`)}`)
@@ -331,7 +476,7 @@ export async function scrapeHistory(cookies, opts = {}) {
 
     const finalCount = await page.evaluate(
       sel => document.querySelectorAll(sel).length,
-      RENDERER_COUNT_SEL
+      RENDERER_SEL
     )
 
     log(`Scroll complete  ${dim(`${finalCount} renderer elements in DOM`)}`)
@@ -361,157 +506,7 @@ export async function scrapeHistory(cookies, opts = {}) {
     //
     // Extract videos
     //
-    const videos = await page.evaluate(() => {
-      const seen  = new Map()
-
-      // YouTube video ID: exactly 11 base64url characters
-      const YT_ID_RE = /^[a-zA-Z0-9_-]{11}$/
-
-      // Helper: extract a clean videoId from a URL, or null
-      function extractId(href) {
-        try {
-          const u = new URL(href)
-          const v = u.searchParams.get('v')
-            || u.pathname.match(/\/shorts\/([a-zA-Z0-9_-]{11})/)?.[1]
-          return v && YT_ID_RE.test(v) ? v : null
-        } catch { return null }
-      }
-
-      //
-      // How YouTube history page DOM extraction works
-      // ─────────────────────────────────────────────
-      //
-      // YouTube renders the history feed using Web Components — custom HTML elements
-      // whose tag names start with "ytd-" (legacy) or "yt-" (new component system).
-      // Each video in the history is wrapped in one of these renderer elements, which
-      // act as self-contained components with their own scoped styles and structure.
-      //
-      // As of 2024/2025, two renderer families coexist on the history page:
-      //
-      //   yt-lockup-view-model          ~95% of entries (new system)
-      //   ytd-video-renderer            ~5% of entries (legacy, used for films/shorts)
-      //
-      // We iterate over renderer elements rather than scanning all links on the page.
-      // This is critical: the page also contains sidebar links, related-video panels,
-      // and navigation links — all with /watch?v= URLs — that would pollute results
-      // and win the de-duplication race if we scanned links directly.
-      //
-      // De-duplication: the `seen` Map keyed on videoId prevents the same video from
-      // being added twice. The first occurrence (topmost in DOM = most recently watched)
-      // wins. YouTube IDs are always exactly 11 base64url characters ([A-Za-z0-9_-]{11});
-      // we validate this to reject shelf/section header links that aren't real videos.
-      //
-      // yt-lockup-view-model structure:
-      //
-      //   <yt-lockup-view-model>
-      //     <a class="ytLockupViewModelContentImage">          ← thumbnail link
-      //       <div class="ytBadgeShapeText">16:00</div>        ← duration badge
-      //     </a>
-      //     <yt-lockup-metadata-view-model>
-      //       <h3 class="ytLockupMetadataViewModelHeadingReset">
-      //         <a class="ytLockupMetadataViewModelTitle" href="/watch?v=...">
-      //           <span class="ytAttributedStringHost...">Title text</span>
-      //         </a>
-      //       </h3>
-      //       <yt-content-metadata-view-model>
-      //         <span class="ytContentMetadataViewModelMetadataText">Channel</span>
-      //         <span class="ytContentMetadataViewModelMetadataText">213K views</span>
-      //       </yt-content-metadata-view-model>
-      //     </yt-lockup-metadata-view-model>
-      //   </yt-lockup-view-model>
-      //
-      // Legacy ytd-video-renderer structure (films, some Shorts):
-      //
-      //   <ytd-video-renderer>
-      //     <ytd-thumbnail>
-      //       <ytd-thumbnail-overlay-time-status-renderer>
-      //         <span id="text">1:46:52</span>                 ← duration
-      //       </ytd-thumbnail-overlay-time-status-renderer>
-      //     </ytd-thumbnail>
-      //     <a id="video-title" href="/watch?v=...">Title</a>
-      //     <ytd-channel-name>
-      //       <yt-formatted-string id="text">Channel</yt-formatted-string>
-      //     </ytd-channel-name>
-      //     <div id="metadata-line">
-      //       <span class="inline-metadata-item">27K views</span>
-      //     </div>
-      //   </ytd-video-renderer>
-      //
-      const RENDERER_SEL = [
-        'ytd-video-renderer',
-        'ytd-history-entry-renderer',
-        'ytd-compact-video-renderer',
-        'ytd-grid-video-renderer',
-        'ytd-reel-item-renderer',
-        'ytd-playlist-video-renderer',
-        'yt-lockup-view-model', // new component system (2024+), most history entries
-      ].join(', ')
-
-      for (const renderer of document.querySelectorAll(RENDERER_SEL)) {
-        const isLockup = renderer.tagName.toLowerCase() === 'yt-lockup-view-model'
-
-        let link, title, channel, duration = '', views = ''
-
-        if (isLockup) {
-          //
-          // yt-lockup-view-model — YouTube's new component system (2024+)
-          //
-          // Class names: camelCase (current) with kebab-case BEM fallbacks for older renders.
-          //
-          //   title:    h3.ytLockupMetadataViewModelHeadingReset
-          //   watchURL: a.ytLockupMetadataViewModelTitle[href]
-          //   duration: div.ytBadgeShapeText  ("16:00", "SHORTS")
-          //   channel:  span.ytContentMetadataViewModelMetadataText  [0]
-          //   views:    span.ytContentMetadataViewModelMetadataText  [1]
-          //
-          link  = renderer.querySelector('a.ytLockupMetadataViewModelTitle[href]')
-          title = renderer.querySelector('h3.ytLockupMetadataViewModelHeadingReset')
-            ?.textContent?.trim() ?? ''
-
-          const rawDur = renderer.querySelector('div.ytBadgeShapeText')
-            ?.textContent?.trim() ?? ''
-          if (rawDur && rawDur !== 'SHORTS') duration = rawDur
-
-          const spans = renderer.querySelectorAll('span.ytContentMetadataViewModelMetadataText')
-          channel = spans[0]?.textContent?.trim() ?? ''
-          views   = spans[1]?.textContent?.trim() ?? ''
-
-        } else {
-          //
-          // Legacy ytd-* renderers — films and some Shorts still use these
-          // Confirmed selectors from DOM diagnostic
-          //
-          link    = renderer.querySelector('a#video-title[href]')
-          title   = link?.textContent?.trim() ?? ''
-          channel = renderer.querySelector('ytd-channel-name yt-formatted-string#text')
-            ?.textContent?.trim() ?? ''
-
-          const raw = renderer
-            .querySelector('ytd-thumbnail-overlay-time-status-renderer span#text')
-            ?.textContent?.trim() ?? ''
-          if (raw && raw !== 'SHORTS') duration = raw
-
-          views = renderer.querySelector('span.inline-metadata-item')
-            ?.textContent?.trim() ?? ''
-        }
-
-        if (!link || !title) continue
-
-        const videoId = extractId(link.href)
-        if (!videoId || seen.has(videoId)) continue
-
-        const isShort = new URL(link.href).pathname.startsWith('/shorts/')
-          || (!duration && renderer.querySelector('div.ytBadgeShapeText')
-              ?.textContent?.trim() === 'SHORTS')
-
-        seen.set(videoId, {
-          videoId, title, channel, duration, views, isShort,
-          url: isShort ? `https://www.youtube.com/shorts/${videoId}` : link.href,
-        })
-      }
-
-      return [...seen.values()]
-    })
+    const videos = await page.evaluate(extractVideos, RENDERER_SEL)
 
     const result = maxVideos != null ? videos.slice(0, maxVideos) : videos
 
@@ -525,13 +520,11 @@ export async function scrapeHistory(cookies, opts = {}) {
     return result
 
   } catch (err) {
-    console.error(`  ${c.bred('✖')}  ${err.message}`)
     const errFile = `yt-history-error-${Date.now()}.png`
-    await page.screenshot({ path: errFile, fullPage: true }).catch(() => {})
-    console.log(`  ${dim('·')}  Screenshot saved to ${dim(errFile)}`)
+    const saved = await page.screenshot({ path: errFile, fullPage: true }).then(() => true, () => false)
+    if (saved) console.log(`  ${dim('·')}  Screenshot saved to ${dim(errFile)}`)
     throw err
   } finally {
-    await context.close()
     await browser.close()
   }
 }
