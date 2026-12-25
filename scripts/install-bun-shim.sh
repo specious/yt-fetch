@@ -27,7 +27,7 @@ for arg in "$@"; do
   case "$arg" in
     --uninstall) MODE="uninstall" ;;
     --help|-h)   MODE="help" ;;
-    *) die "Unknown argument: $arg\n  Usage: $(basename \"$0\") [--uninstall | --help]" ;;
+    *) die "Unknown argument: $arg\n  Usage: ${CMD} [--uninstall | --help]" ;;
   esac
 done
 
@@ -153,8 +153,10 @@ fi
 command -v cc &>/dev/null \
   || die "Xcode command-line tools required.\n  Install: xcode-select --install"
 
-SHIM_C="$(mktemp /tmp/libicucore_shim_XXXXXX.c)"
-trap 'rm -f "$SHIM_C"' EXIT
+# macOS mktemp only expands trailing X's, so make a directory and name the file inside it.
+SHIM_TMP="$(mktemp -d /tmp/libicucore_shim_XXXXXX)"
+trap 'rm -rf "$SHIM_TMP"' EXIT
+SHIM_C="$SHIM_TMP/shim.c"
 
 log "Writing shim source"
 
@@ -170,7 +172,7 @@ cat > "$SHIM_C" << 'CSRC'
  * Delegations (forward to older equivalent API):
  *   ubrk_clone                  ICU 69 → ubrk_safeClone
  *
- * Stubs (return U_UNSUPPORTED_ERROR; Bun handles gracefully):
+ * Stubs (do nothing and return NULL/0):
  *   ucal_getTimeZoneOffsetFromLocal              ICU 69
  *   udtitvfmt_formatCalendarToResult             ICU 67
  *   udtitvfmt_formatToResult                     ICU 67
@@ -209,11 +211,6 @@ typedef int32_t  UErrorCode;
 typedef uint16_t UChar;
 typedef double   UDate;
 
-enum {
-  U_ZERO_ERROR        = 0,
-  U_UNSUPPORTED_ERROR = 16,
-};
-
 typedef enum { UCAL_WALL_TIME = 0 }                        UTimeZoneLocalOption;
 typedef enum { UNUM_RANGE_COLLAPSE_AUTO = 0 }              UNumberRangeCollapse;
 typedef enum { UNUM_IDENTITY_FALLBACK_APPROXIMATELY = 0 }  UNumberRangeIdentityFallback;
@@ -231,9 +228,10 @@ UBreakIterator *ubrk_clone(const UBreakIterator *bi, UErrorCode *status) {
   return ubrk_safeClone(bi, (void*)0, (int32_t*)0, status);
 }
 
-/* ── Stub macro ─────────────────────────────────────────────────────────────
- * All remaining symbols are stubs that set U_UNSUPPORTED_ERROR and return 0.
- * Bun checks UErrorCode after every ICU call and falls back gracefully.
+/* ── Stub macros ────────────────────────────────────────────────────────────
+ * All remaining symbols only need to exist so that Bun loads. They do nothing
+ * and return NULL/0, and do NOT set the caller's UErrorCode, so the features
+ * behind them (date and number range formatting) do not work.
  */
 #define STUB_VOID(name) \
   __attribute__((visibility("default"))) void name() {}
