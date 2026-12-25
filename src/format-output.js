@@ -11,7 +11,7 @@ import { c, dim, bold } from './ansi.js'
 //   title    — always present
 //   channel  — always present; for licensed films this is "Genre • Year" not a channel
 //   duration — present for regular videos and films; absent for Shorts
-//   views    — present for Shorts; absent for regular videos on the history page
+//   views    — present for most videos and Shorts; see scrape.js for where it is read
 //   isShort  — true when URL is /shorts/ID
 //   url      — youtu.be/ID or youtube.com/shorts/ID or canonical form
 //
@@ -132,13 +132,14 @@ export function printJSON(videos, { urlStyle = 'short', sort = 'asc', quiet = fa
 //
 
 // Quote a YAML scalar value with single quotes when necessary.
-// Triggers: YAML flow-indicator/special chars, leading/trailing whitespace,
-// or strings that a YAML parser would misread as a boolean, null, or number.
+// Triggers: YAML flow-indicator/special chars, anything not starting with a letter
+// (block indicators like "- ", "~", signed numbers), trailing whitespace, or words
+// a YAML parser would misread as a boolean or null.
 // Single-quote style is safe for all content — internal quotes are doubled ('').
 function yamlStr(s) {
   if (!s) return "''"
-  if (/[:#\[\]{}&*!|>'"%@`,]/.test(s) || /^\s|\s$/.test(s) ||
-      /^(true|false|null|yes|no|on|off|\d.*)$/i.test(s)) {
+  if (/[:#\[\]{}&*!|>'"%@`,]/.test(s) || /^\P{L}|\s$/u.test(s) ||
+      /^(true|false|null|yes|no|on|off|y|n)$/i.test(s)) {
     return `'${s.replace(/'/g, "''")}'`
   }
   return s

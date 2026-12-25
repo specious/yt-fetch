@@ -65,9 +65,11 @@ function parseArgs(argv) {
     let key = arg
     let value = null
 
-    // Handle --option=value
+    // Handle --option=value (the value may itself contain '=')
     if (arg.startsWith('--') && arg.includes('=')) {
-      [key, value] = arg.split('=', 2)
+      const eq = arg.indexOf('=')
+      key   = arg.slice(0, eq)
+      value = arg.slice(eq + 1)
     }
 
     const spec = optionSpecs.find(s => s.flags.includes(key))
@@ -90,8 +92,8 @@ function parseArgs(argv) {
       }
 
       if (spec.type === 'int') {
-        const num = parseInt(val, 10)
-        if (isNaN(num)) die(`Invalid integer for ${key}: ${val}`)
+        const num = Number(val)
+        if (!val.trim() || !Number.isInteger(num)) die(`Invalid integer for ${key}: ${val}`)
         val = num
       }
 
@@ -280,7 +282,8 @@ async function main() {
   try {
     const allCandidates = await findAllCookies()
 
-    if (opts.list) { listCandidates(allCandidates); process.exit(0) }
+    // The list is the requested output, so --quiet only hides the scan progress.
+    if (opts.list) { restoreOutput(); listCandidates(allCandidates); process.exit(0) }
 
     const candidates = (opts.browser || opts.profile)
       ? filterCandidates(allCandidates, opts)
@@ -288,16 +291,26 @@ async function main() {
 
     // If auto-selecting a Chromium browser but Firefox sessions are also available,
     // show a subtle hint — Firefox never requires a Keychain prompt.
-    const willNeedKeychain = !opts.interactive &&
+    const willNeedKeychain = process.platform === 'darwin' && !opts.interactive &&
       candidates[0]?.config?.cols?.encrypted &&
       allCandidates.some(c => c.browser.toLowerCase().includes('firefox'))
     if (willNeedKeychain) {
       console.log(`  ${dim('·')}  ${dim('Tip: Firefox never requires Keychain access')}  ${dim('(-b firefox)')}`)
     }
 
-    const selected = opts.interactive
-      ? await interactivePick(candidates)
-      : autoSelect(candidates)
+    let selected
+    if (opts.interactive) {
+      // The picker must stay visible under --quiet; stderr keeps stdout clean.
+      if (opts.quiet) {
+        // Not console.error: Bun sends a bare console.error() newline to stdout.
+        console.log          = (...args) => process.stderr.write(args.join(' ') + '\n')
+        process.stdout.write = process.stderr.write.bind(process.stderr)
+      }
+      selected = await interactivePick(candidates)
+      if (opts.quiet) muteOutput()
+    } else {
+      selected = autoSelect(candidates)
+    }
 
     const extracted = await extractCookies(selected, opts)
 
@@ -309,10 +322,17 @@ async function main() {
     }
 
     // If every cookie failed to decrypt and the cause is v20 app-bound encryption,
-    // exit cleanly — the warning + next-step hint was already printed by decryptCookies.
+    // stop here — the warning + next-step hint was already printed by decryptCookies.
+    // Under --quiet that was muted, so say why nothing was fetched.
     const v20 = getV20Count(selected.config.name)
     const anyValue = extracted.cookies.some(c => c.value && c.value.length > 0)
-    if (!anyValue && v20 > 0) process.exit(0)
+    if (!anyValue && v20 > 0) {
+      if (opts.quiet) {
+        restoreOutput()
+        console.error(`\n  ${c.bred('✖')}  All cookies use v20 app-bound encryption — try -b firefox`)
+      }
+      process.exit(1)
+    }
 
     if (opts.verbose) {
       console.log(`  ${dim('·')}  Normalizing cookies`)
