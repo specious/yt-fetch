@@ -53,7 +53,7 @@ Already have Bun? Skip to step 2.
 ```sh
 git clone https://github.com/specious/yt-fetch
 cd yt-fetch
-bun install    # also downloads the headless Chromium used for scraping (~300 MB)
+bun install    # also downloads the Chrome builds used for scraping (~330 MB)
 bin/yt
 ```
 
@@ -217,9 +217,9 @@ All processing is local:
 
 ## Requirements
 
-- [Bun](https://bun.sh) ≥ 1.0.14
+- [Bun](https://bun.sh) ≥ 1.1.5
 - macOS 13+, Linux (kernel 5.1+), or Windows 10 (1809+) / WSL 2
-  - macOS 11 (Big Sur) and 12 (Monterey) support is attempted via a compatibility shim — see [Older macOS](#older-macos-big-sur--monterey)
+  - On macOS 11 (Big Sur) and 12 (Monterey) only cookie extraction is supported, via a compatibility shim — see [Older macOS](#older-macos-big-sur--monterey)
 - A signed-in YouTube session in a supported browser
 
 ## Diagnostics
@@ -252,7 +252,7 @@ With the shim in place, `bun` works — cookie extraction and `--dry-run` work f
 bin/yt --dry-run
 ```
 
-The remaining open problem is **headless browser launch**: Puppeteer's bundled Chromium may fail to start on older macOS, which blocks the final scraping step. There is no known workaround yet.
+The final scraping step does **not** work on these versions: the Chrome build that Puppeteer downloads requires macOS 13 or newer. There is no supported workaround yet.
 
 See [oven-sh/bun#6035](https://github.com/oven-sh/bun/issues/6035) for upstream tracking.
 

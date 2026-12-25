@@ -2,7 +2,7 @@ import fs from 'fs/promises'
 import os from 'os'
 import path from 'path'
 
-import { Glob } from 'bun' // (requires Bun >= 1.0.14)
+import { Glob } from 'bun' // (absolute patterns require Bun >= 1.1.5)
 
 import { BROWSERS } from './browsers.js'
 import { enrichCandidates } from './select-session.js'
