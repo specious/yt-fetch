@@ -64,7 +64,13 @@ export const BROWSERS = {
     profiles: {
       darwin: ['~/Library/Application Support/Firefox/Profiles/*/'],
       win32:  ['%APPDATA%/Mozilla/Firefox/Profiles/*/', '%LOCALAPPDATA%/Firefox*/Profiles/*/'],
-      ...unixPaths(['~/.mozilla/firefox/*/', '~/.var/app/org.mozilla.firefox/*']),
+      ...unixPaths([
+        '~/.mozilla/firefox/*/',
+        '~/.config/mozilla/firefox/*/', // XDG location, Firefox 147+
+        '~/.var/app/org.mozilla.firefox/.mozilla/firefox/*/', // Flatpak
+        '~/.var/app/org.mozilla.firefox/config/mozilla/firefox/*/',
+        '~/snap/firefox/common/.mozilla/firefox/*/', // Snap (Ubuntu's default)
+      ]),
     },
   },
 
@@ -78,9 +84,26 @@ export const BROWSERS = {
     hostMatch: '%youtube.com',
     sizeMin: 32,
     profiles: {
-      darwin: ['~/Library/Application Support/Google/{Chrome,Chrome Beta,Chrome Dev,Chromium}/*/'],
-      win32:  ['%LOCALAPPDATA%/Google/{Chrome,Chrome Beta,Chrome Dev,Chromium}/User Data/*/'],
-      ...unixPaths(['~/.config/google-chrome*/*', '~/.config/chromium/*']),
+      darwin: ['~/Library/Application Support/Google/{Chrome,Chrome Beta,Chrome Dev}/*/'],
+      win32:  ['%LOCALAPPDATA%/Google/{Chrome,Chrome Beta,Chrome Dev}/User Data/*/'],
+      ...unixPaths(['~/.config/google-chrome*/*/']),
+    },
+  },
+
+  // Separate from Chrome because it keeps its key under "Chromium Safe Storage".
+  chromium: {
+    name: 'Chromium',
+    dbName: CHROMIUM_DB, dbFallback: CHROMIUM_DB_LEGACY,
+    fileType: 'cookie-database',
+    alwaysCopy: false,
+    table: 'cookies',
+    cols: CHROMIUM_COLS,
+    hostMatch: '%youtube.com',
+    sizeMin: 32,
+    profiles: {
+      darwin: ['~/Library/Application Support/Chromium/*/'],
+      win32:  ['%LOCALAPPDATA%/Chromium/User Data/*/'],
+      ...unixPaths(['~/.config/chromium/*/']),
     },
   },
 
@@ -118,7 +141,7 @@ export const BROWSERS = {
     profiles: {
       darwin: ['~/Library/Application Support/Microsoft Edge/*/'],
       win32:  ['%LOCALAPPDATA%/Microsoft/Edge/User Data/*/'],
-      ...unixPaths(['~/.config/microsoft-edge/*']),
+      ...unixPaths(['~/.config/microsoft-edge/*/']),
     },
   },
 
@@ -134,7 +157,7 @@ export const BROWSERS = {
     profiles: {
       darwin: ['~/Library/Application Support/BraveSoftware/Brave-Browser/*/'],
       win32:  ['%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/*/'],
-      ...unixPaths(['~/.config/BraveSoftware/Brave-Browser/*']),
+      ...unixPaths(['~/.config/BraveSoftware/Brave-Browser/*/']),
     },
   },
 

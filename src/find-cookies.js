@@ -60,7 +60,7 @@ function expandWin32PatternForWSL(pattern, windowsUserDir) {
 
 export async function findAllCookies() {
   const results = []
-  const browserOrder = ['firefox', 'chrome', 'brave', 'edge', 'opera', 'safari']
+  const browserOrder = ['firefox', 'chrome', 'chromium', 'brave', 'edge', 'opera', 'safari']
 
   const wslUsers = await getWindowsMntUsers()
 
@@ -105,7 +105,8 @@ export async function findAllCookies() {
             console.log(`${prefix}${dim(display)}  ${dim('(none)')}`)
           }
         } else {
-          // Try dbName first (e.g. Network/Cookies), then dbFallback (Cookies).
+          // Match dbName (e.g. Network/Cookies) and dbFallback (Cookies). Profiles under one
+          // pattern can use different layouts; a profile with both keeps the dbName file.
           const dbCandidates = [
             { db: config.dbName, depth: config.dbName.split('/').length },
             ...(config.dbFallback
@@ -113,7 +114,7 @@ export async function findAllCookies() {
               : []),
           ]
 
-          let found = 0
+          const profiles = new Set()
 
           for (const { db, depth } of dbCandidates) {
             const glob = new Glob(`${base}${db}`)
@@ -123,12 +124,13 @@ export async function findAllCookies() {
               // file back up to the profile directory.
               let profile = file
               for (let i = 0; i < depth; i++) profile = path.dirname(profile)
-              found++
+              if (profiles.has(profile)) continue
+              profiles.add(profile)
               results.push({ path: file, browser: config.name, profile, config, mtimeMs: 0, sizeBytes: 0, score: 0 })
             }
-            if (found > 0) break // Don't try fallback if primary matched
           }
 
+          const found = profiles.size
           if (found === 0) {
             console.log(`${prefix}${dim(display)}  ${dim('(none)')}`)
           } else {
