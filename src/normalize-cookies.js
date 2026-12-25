@@ -1,8 +1,10 @@
 import { chromeTimestampToUnix } from './browsers.js'
 
-// Chrome stores expiry as microseconds since the Windows epoch (Jan 1 1601).
-// Values above this threshold cannot be Unix timestamps — convert them.
+// Expiry units differ by source: Chromium stores microseconds since the Windows
+// epoch (Jan 1 1601), Firefox 142+ stores Unix milliseconds, and older Firefox
+// stores Unix seconds. The magnitudes are far enough apart to tell them apart.
 const CHROME_TIMESTAMP_THRESHOLD = 10_000_000_000_000
+const MILLISECONDS_THRESHOLD     = 100_000_000_000
 
 // YouTube's cookie header has a ~4KB limit per request. Firefox sessions
 // accumulate many ST-* sub-tokens (one per logged-in account context) that
@@ -13,7 +15,8 @@ const CHROME_TIMESTAMP_THRESHOLD = 10_000_000_000_000
 // auth cookies (SID, SAPISID, HSID etc.) that actually gate login state.
 const SKIP_PATTERN = /^ST-[a-z0-9]+$/i
 
-function normalizeExpiry(raw) {
+// Returns Unix seconds, or undefined for a session cookie.
+export function normalizeExpiry(raw) {
   const n = Number(raw ?? -1)
 
   // Return undefined so the caller can omit `expires` entirely — Puppeteer
@@ -24,28 +27,23 @@ function normalizeExpiry(raw) {
   if (n > CHROME_TIMESTAMP_THRESHOLD)
     return chromeTimestampToUnix(n)
 
+  if (n > MILLISECONDS_THRESHOLD)
+    return Math.floor(n / 1000)
+
   // Already Unix seconds
   return n
 }
 
-// sameSite integer mappings differ between Firefox and Chromium.
-//
-// Chromium:  -1/unset → omit,  0 → omit (permissive, not "None"),  1 → Strict,  2 → Lax,  3 → None
-// Firefox:         0  → omit,  1 → Lax,  2 → Strict,  256 (0x100) → None
-//
-// Ambiguity: Chromium 2 = Lax, Firefox 2 = Strict. Since getQuery() normalises
-// both to the same `sameSite` field without a browser-family tag, we use the
-// Chromium mapping for 1 and 2. In practice YouTube cookies rarely carry sameSite=2
-// from Firefox, so this edge case doesn't cause real problems.
+// Chromium and Firefox agree on 0 = None, 1 = Lax, 2 = Strict. Anything else
+// (Chromium -1, Firefox 256) means unspecified and is omitted.
 //
 // Puppeteer rejects 'None' on non-Secure cookies (CDP error), so we always
 // check `isSecure` before emitting 'None'.
 function normalizeSameSite(raw, isSecure) {
   const n = Number(raw ?? -1)
-  if (n === 256) return isSecure ? 'None' : undefined
-  if (n === 3)   return isSecure ? 'None' : undefined
-  if (n === 2)   return 'Lax'
-  if (n === 1)   return 'Strict'
+  if (n === 0) return isSecure ? 'None' : undefined
+  if (n === 1) return 'Lax'
+  if (n === 2) return 'Strict'
   return undefined
 }
 

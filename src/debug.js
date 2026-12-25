@@ -1,4 +1,5 @@
 import { c, dim, bold, pad } from './ansi.js'
+import { normalizeExpiry } from './normalize-cookies.js'
 
 //
 // Debug rendering helpers — only used when --debug is passed.
@@ -116,14 +117,8 @@ export function renderCookie(cookie) {
 function formatExpiryHint(fieldName, rawValue) {
   if (!/expir/i.test(fieldName)) return ''
 
-  const v = Number(rawValue ?? -1)
-  if (v <= 0) return dim('(ephemeral session cookie)')
-
-  // Chrome uses microseconds since Windows epoch (Jan 1, 1601).
-  // Values > 1e13 can't be Unix seconds — convert from Chrome epoch.
-  const unix = v > 1e13
-    ? Math.floor(v / 1_000_000) - 11644473600
-    : v
+  const unix = normalizeExpiry(rawValue)
+  if (unix === undefined) return dim('(ephemeral session cookie)')
 
   const date = new Date(unix * 1000)
   if (isNaN(date.getTime())) return ''
