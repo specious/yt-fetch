@@ -1,32 +1,25 @@
 import { execFileSync } from 'child_process'
-import { createDecipheriv, pbkdf2Sync } from 'crypto'
+import { createDecipheriv, createHash, pbkdf2Sync } from 'crypto'
 import { readFileSync } from 'fs'
-import path from 'path'
 
 import { dim } from './ansi.js'
 
 //
 // Chromium cookie decryption — cross-platform
 //
-// Blob format (macOS / Linux):
-//   [ "v10"/"v11" (3B) | AES-128-CBC ciphertext ]
-//   Key: PBKDF2-SHA1(keychain_password, 'saltysalt', iterations=1003, keylen=16)
+// Every encrypted value starts with a 3-byte version tag.
 //
-// Two ciphertext layouts exist in the wild:
+// macOS / Linux / BSD: [tag 3B][AES-128-CBC ciphertext], IV = 16 × 0x20,
+// key = PBKDF2-SHA1(password, salt, iterations, 16 bytes)
 //
-//   Standard (Chrome, Brave, Edge, older Chromium):
-//     IV = 16 × 0x20 (hardcoded space chars)
-//     ciphertext starts at byte 3
+//   platform  tag  password                    salt       iterations
+//   macOS     v10  Keychain "Safe Storage"     saltysalt  1003
+//   macOS     v11  Keychain "Safe Storage"     pepper     1003  (Chrome 158+, custom user data dirs)
+//   Linux     v10  "peanuts" (no keyring)      saltysalt  1
+//   Linux     v11  secret service / KWallet    saltysalt  1
 //
-//   Nonce-prefix (Opera, Chrome Beta, newer Chromium builds):
-//     A 32-byte per-session nonce is prepended to every value before encryption.
-//     blob: [v10 3B][CT_nonce1 16B][CT_nonce2 16B][CT_value ...]
-//     To skip the nonce, use CT_nonce2 (blob[19:35]) as the CBC IV
-//     and blob[35:] as the ciphertext — pure CBC chaining math.
-//
-// We try the standard path first. If it produces non-printable output we
-// retry with the nonce-skip path. This auto-detects the layout without
-// needing to know which browser variant wrote the blob.
+// Linux clients have also been known to encrypt with an empty password, so
+// that is tried last (Chromium does the same).
 //
 // Windows:
 //   v10: AES-256-GCM. The AES key is stored in the browser's "Local State" file as
@@ -35,23 +28,18 @@ import { dim } from './ansi.js'
 //        [v10 3B][IV 12B][ciphertext + GCM tag 16B].
 //   v20: app-bound AES (Chrome 127+) — not supported, clear error given
 //
-// Linux key storage:
-//   Chromium-family browsers store the PBKDF2 password in whichever secret store
-//   is available at first launch. The lookup attributes vary by browser version,
-//   distro, and backend (gnome-libsecret vs kwallet). If no secret store was
-//   available at launch, the browser falls back to basic mode — cookies are either
-//   stored with a hardcoded key or unencrypted. See getPasswordLinux() below.
+// Since cookie database version 24 (Chrome 130) the plaintext starts with
+// SHA256(host_key), which binds the value to its domain. See stripHostHash().
 //
 
-const ITERATIONS       = 1003  // used with secret-service key
-const ITERATIONS_BASIC = 1     // 1 iteration (not 1003): the password is a public constant, so PBKDF2 hardening adds nothing
 const KEY_LEN          = 16
-const SALT             = Buffer.from('saltysalt')
+const ITERATIONS_MAC   = 1003
+const ITERATIONS_LINUX = 1
+const SALT             = 'saltysalt'
+const SALT_MAC_V11     = 'pepper'
 const STANDARD_IV      = Buffer.alloc(16, ' ')  // 16 × 0x20
 
-// Chromium's "basic" fallback password — used when no secret service is
-// available at browser launch. Iterations=1 (not 1003) distinguishes it
-// from the secret-service-derived key.
+// Chromium's "basic" password, used when no secret service is available.
 const PEANUTS_PASSWORD = 'peanuts'
 
 const PREFIX_V10 = Buffer.from('v10')
@@ -128,13 +116,16 @@ function getPasswordMacOS(serviceName, browserName) {
     )
     return out.trim()
   } catch (err) {
-    // exit 36  = user clicked "Don't Allow" or cancelled the prompt
-    // exit 128 = timed out waiting for the prompt (treated as cancel)
-    if (err.status === 36 || err.status === 128 || err.killed) {
+    // exit 128 = user cancelled the prompt. A prompt left unanswered until our
+    // timeout is treated the same way.
+    if (err.status === 128 || err.code === 'ETIMEDOUT') {
       throw new KeychainCancelledError(browserName ?? serviceName)
     }
+    // exit 36 = no way to show a prompt (locked keychain, SSH, cron)
     // exit 44 = entry not found (browser never opened, or entry was deleted)
-    const hint = err.status === 44
+    const hint = err.status === 36
+      ? 'The Keychain is locked or cannot prompt here — try "security unlock-keychain" first.'
+      : err.status === 44
       ? `Entry not found — has ${browserName ?? serviceName} been opened at least once?`
       : `Unexpected error (exit ${err.status}) — try running "security find-generic-password -s '${serviceName}' -w" manually.`
     throw new Error(`Keychain read failed for "${serviceName}".\n  → ${hint}`)
@@ -189,25 +180,27 @@ function kwalletLookup(serviceName, timeout = 5_000) {
 //     5. folder "<Name> Keys", key "<Name> Safe Storage"
 //        — standard KDE wallet layout
 //
-// If none succeed, the key was never stored — Opera/Chrome likely launched without
-// a secret service available and fell back to "basic" (plaintext or no) encryption.
-// In that case the v10 prefix means the cookies are encrypted with a fixed key
-// derived from an empty password. We try that as a last resort.
+// If none succeed there is no key for v11 cookies, and null is returned.
+// (v10 cookies never need the secret store.)
 //
-function getPasswordLinux(serviceName, browserName) {
+// On Linux, Edge and Opera file their key under Chromium's name.
+//
+function getPasswordLinux(serviceName) {
+  const name = /Edge|Opera/.test(serviceName) ? 'Chromium Safe Storage' : serviceName
+
   // Derive the short browser name from the service name for lookup attributes
-  const shortName = serviceName.replace(' Safe Storage', '').toLowerCase()
+  const shortName = name.replace(' Safe Storage', '').toLowerCase()
 
   //
   // 1. Classic gnome-libsecret: service + account
   //
-  const try1 = secretToolLookup(['service', serviceName, 'account', shortName])
+  const try1 = secretToolLookup(['service', name, 'account', shortName])
   if (try1) return try1
 
   //
   // 2. Title attribute
   //
-  const try2 = secretToolLookup(['Title', serviceName])
+  const try2 = secretToolLookup(['Title', name])
   if (try2) return try2
 
   //
@@ -226,17 +219,10 @@ function getPasswordLinux(serviceName, browserName) {
   //
   // 5. KWallet
   //
-  const try5 = kwalletLookup(serviceName)
+  const try5 = kwalletLookup(name)
   if (try5) return try5
 
-  //
-  // Nothing found in any secret store. The browser likely launched without a
-  // secret service available and fell back to Chromium's "basic" mode, which
-  // uses PBKDF2-SHA1("peanuts", 'saltysalt', iterations=1, keylen=16).
-  // Signal this to the caller with a null return so it can use the right
-  // key derivation parameters.
-  //
-  console.warn(`  ⚠  No secret service entry found for ${serviceName} — trying basic fallback key.`)
+  console.warn(`  ⚠  No secret service entry found for ${name}`)
   return null
 }
 
@@ -332,79 +318,52 @@ function getChromiumWindowsKey(profileDir) {
 
 const keyCache = new Map()
 
-function getDerivedKey(browserName) {
+const deriveKey = (password, salt, iterations) =>
+  pbkdf2Sync(Buffer.from(password, 'utf8'), salt, iterations, KEY_LEN, 'sha1')
+
+const isLinuxLike = () => ['linux', 'freebsd', 'openbsd', 'netbsd'].includes(process.platform)
+
+// The AES keys worth trying for a blob with the given version tag, best first.
+function candidateKeys(browserName, prefix) {
   // Cache by service name so Chrome and "Chrome Beta" share one lookup
   // (they use the same "Chrome Safe Storage" entry).
-  const svc = serviceNameFor(browserName)
+  const svc      = serviceNameFor(browserName)
+  const tag      = prefix.toString('ascii')
+  const cacheKey = `${svc ?? browserName}:${tag}`
+  if (keyCache.has(cacheKey)) return keyCache.get(cacheKey)
 
+  let keys
   if (process.platform === 'darwin') {
     if (!svc) throw new Error(`No Keychain service name known for: ${browserName}`)
-    if (keyCache.has(svc)) return keyCache.get(svc)
 
     const password = getPasswordMacOS(svc, browserName)
-    const key    = pbkdf2Sync(Buffer.from(password, 'utf8'), SALT, ITERATIONS, KEY_LEN, 'sha1')
-    const result = { key, isBasic: false }
-    keyCache.set(svc, result)
-    return result
+    keys = [deriveKey(password, prefix.equals(PREFIX_V11) ? SALT_MAC_V11 : SALT, ITERATIONS_MAC)]
+  } else if (isLinuxLike()) {
+    // secret-tool works wherever libsecret is available, including FreeBSD.
+    const password = prefix.equals(PREFIX_V11)
+      ? getPasswordLinux(svc ?? browserName)
+      : PEANUTS_PASSWORD
+
+    keys = [password, '']
+      .filter(p => p !== null)
+      .map(p => deriveKey(p, SALT, ITERATIONS_LINUX))
+  } else {
+    throw new Error(`candidateKeys: unsupported platform ${process.platform}`)
   }
 
-  // Linux and BSDs both use libsecret / kwallet via the same code path.
-  // secret-tool works wherever libsecret is available, including FreeBSD.
-  if (process.platform === 'linux'   ||
-      process.platform === 'freebsd' ||
-      process.platform === 'openbsd' ||
-      process.platform === 'netbsd') {
-    const k = svc ?? browserName
-
-    // Return a { key, isBasic } object so the decryption path knows whether
-    // to expect the 32-byte host-binding prefix in the plaintext.
-    if (keyCache.has(k)) return keyCache.get(k)
-
-    const password = getPasswordLinux(k, browserName)
-
-    if (password === null) {
-      // No secret service entry — use the Chromium basic fallback.
-      // Basic mode: PBKDF2-SHA1("peanuts", 'saltysalt', iterations=1, keylen=16)
-      const derived = pbkdf2Sync(Buffer.from(PEANUTS_PASSWORD, 'utf8'), SALT, ITERATIONS_BASIC, KEY_LEN, 'sha1')
-      const result  = { key: derived, isBasic: true }
-      keyCache.set(k, result)
-      return result
-    }
-
-    const derived = pbkdf2Sync(Buffer.from(password, 'utf8'), SALT, ITERATIONS, KEY_LEN, 'sha1')
-    const result  = { key: derived, isBasic: false }
-    keyCache.set(k, result)
-    return result
-  }
-
-  throw new Error(`getDerivedKey: unsupported platform ${process.platform}`)
+  keyCache.set(cacheKey, keys)
+  return keys
 }
 
 //
 // Decryption
 //
 
-// Strip the 32-byte SHA256(host_key) domain-binding prefix that newer
-// Chromium versions prepend to the plaintext before encrypting.
-// In basic mode the prefix is always present; in secret-service mode it
-// depends on the browser version.
-//
-// Must operate on a raw Buffer, not a UTF-8 string: the 32-byte SHA256 hash
-// can contain byte pairs that form valid multi-byte UTF-8 sequences, making
-// the resulting JS string shorter than 32 characters. Slicing at char index 32
-// then cuts one or more bytes into the actual cookie value.
-function stripPrefixBuffer(buf) {
-  if (!buf || buf.length <= 32) return buf
-  // Detection heuristic: a SHA256 hash has entropy across the full byte range and will
-  // contain non-ASCII bytes; a real cookie value is printable ASCII. If the first 32
-  // bytes look like binary AND the bytes after them are printable, we have the prefix.
-  // latin1 gives a 1:1 byte→char mapping so the regex sees all 32 bytes without
-  // multi-byte folding — see the function-level comment above for why this matters.
-  if (!/^[ -~]{32}/.test(buf.subarray(0, 32).toString('latin1'))
-      && isPrintable(buf.subarray(32).toString('utf8'))) {
-    return buf.subarray(32)
-  }
-  return buf
+// Remove the leading SHA256(host_key) if present; otherwise return `plain` itself.
+// Comparing the actual hash is exact, so older databases without it are safe.
+function stripHostHash(plain, host) {
+  const hash = createHash('sha256').update(host ?? '').digest()
+  return plain.subarray(0, hash.length).equals(hash) ? plain.subarray(hash.length) : plain
 }
 
 // AES-128-CBC decrypt; returns null on any error (bad padding, wrong key, etc.).
@@ -420,7 +379,7 @@ function tryCBC(key, iv, ct) {
   }
 }
 
-function decryptBlob(encryptedValue, browserName, profileDir = null) {
+function decryptBlob(encryptedValue, host, browserName, profileDir = null) {
   const buf    = toBuffer(encryptedValue)
   const prefix = chromiumPrefix(buf)
   if (!prefix) return null
@@ -438,9 +397,6 @@ function decryptBlob(encryptedValue, browserName, profileDir = null) {
     // Path 1: AES-256-GCM with key from Local State (Chrome 80+ / Opera normal mode)
     // blob: [v10 3B][IV 12B][ciphertext][GCM tag 16B]
     //
-    // Newer Chromium builds also prepend a 32-byte SHA256(host_key) domain-binding
-    // prefix to the plaintext before encrypting — strip it the same way Linux does.
-    //
     if (profileDir) {
       const aesKey = getChromiumWindowsKey(profileDir)
       if (aesKey) {
@@ -452,7 +408,7 @@ function decryptBlob(encryptedValue, browserName, profileDir = null) {
           const d = createDecipheriv('aes-256-gcm', aesKey, iv)
           d.setAuthTag(tag)
           const plain = Buffer.concat([d.update(enc), d.final()])
-          return stripPrefixBuffer(plain).toString('utf8')
+          return stripHostHash(plain, host).toString('utf8')
         } catch {
           gcmFailedFor.add(browserName)
         }
@@ -467,11 +423,11 @@ function decryptBlob(encryptedValue, browserName, profileDir = null) {
     // The GCM blob layout ([v10][IV 12B][ct][tag 16B]) is not 16-byte aligned so tryCBC
     // rejects it immediately; peanuts only fires for actual CBC-format blobs.
     //
-    const peanutsKey = pbkdf2Sync(Buffer.from(PEANUTS_PASSWORD), SALT, ITERATIONS_BASIC, KEY_LEN, 'sha1')
+    const peanutsKey = deriveKey(PEANUTS_PASSWORD, SALT, ITERATIONS_LINUX)
     const ct = buf.subarray(PREFIX_LEN)
     const peanutsBuf = tryCBC(peanutsKey, STANDARD_IV, ct)
     if (peanutsBuf) {
-      const stripped = stripPrefixBuffer(peanutsBuf)
+      const stripped = stripHostHash(peanutsBuf, host)
       const v = stripped.toString('utf8')
       if (isPrintable(v)) return v
     }
@@ -483,41 +439,17 @@ function decryptBlob(encryptedValue, browserName, profileDir = null) {
   }
 
   // macOS / Linux / BSD: AES-128-CBC, PBKDF2-derived key
-  const { key, isBasic } = getDerivedKey(browserName)
+  const ct = buf.subarray(PREFIX_LEN)
 
-  const ct = buf.subarray(PREFIX_LEN)  // everything after "v10"/"v11"
+  for (const key of candidateKeys(browserName, prefix)) {
+    const plain = tryCBC(key, STANDARD_IV, ct)
+    if (plain === null) continue
 
-  //
-  // Path 1: standard (fixed 16-space IV, full ciphertext)
-  //
-  const standardBuf = tryCBC(key, STANDARD_IV, ct)
-  if (standardBuf !== null) {
-    const stripped = isBasic ? stripPrefixBuffer(standardBuf) : standardBuf
-    const v = stripped.toString('utf8')
-    if (isPrintable(v)) return v
-  }
-
-  //
-  // Path 2: nonce-prefix (Opera, Chrome Beta, newer Chromium)
-  //
-  // blob: [prefix 3B][CT_nonce1 16B][CT_nonce2 16B][CT_value ...]
-  // Skip nonce by using CT_nonce2 as the CBC IV for the value blocks.
-  // Requires at least 3 blocks past the prefix (nonce1 + nonce2 + value).
-  if (ct.length >= 48) {
-    const nonceIV = ct.subarray(16, 32)  // CT_nonce2 = blob[19:35]
-    const valueCT = ct.subarray(32)      // CT_value  = blob[35:]
-    const nonceBuf = tryCBC(key, nonceIV, valueCT)
-    if (nonceBuf !== null) {
-      const stripped = isBasic ? stripPrefixBuffer(nonceBuf) : nonceBuf
-      const v = stripped.toString('utf8')
-      if (isPrintable(v)) return v
-    }
-  }
-
-  // Return stripped standard result even if not printable — caller handles bad values
-  if (standardBuf !== null) {
-    const stripped = isBasic ? stripPrefixBuffer(standardBuf) : standardBuf
-    return stripped.toString('utf8')
+    // A matching host hash proves the key is right (and the value may be empty).
+    // Without one, printable output is the only evidence.
+    const stripped = stripHostHash(plain, host)
+    const value    = stripped.toString('utf8')
+    if (stripped !== plain || isPrintable(value)) return value
   }
 
   return null
@@ -541,8 +473,8 @@ export function decryptCookies(cookies, browserName, profileDir = null) {
 
   for (const cookie of cookies) {
     try {
-      const plaintext = decryptBlob(cookie.encryptedValue, browserName, profileDir)
-      if (plaintext !== null && plaintext.length > 0) {
+      const plaintext = decryptBlob(cookie.encryptedValue, cookie.domain, browserName, profileDir)
+      if (plaintext !== null) {
         cookie.value = plaintext
         decrypted++
       } else {
@@ -572,14 +504,14 @@ export function decryptCookies(cookies, browserName, profileDir = null) {
     if (decrypted > 0)  parts.push(`${decrypted} decrypted`)
     if (v20 > 0)        parts.push(`${v20} v20`)
     if (failOther > 0)  parts.push(`${failOther} failed`)
-    console.log(`  ✔  ${parts.join(', ')}`)
+    console.log(`  ${decrypted > 0 ? '✔' : '✖'}  ${parts.join(', ')}`)
 
     if (v20 > 0 && decrypted === 0) {
       console.warn(`  ⚠  All cookies use v20 app-bound encryption (Chrome/Edge 130+ blocks offline decryption)`)
       console.warn(`     → Use Firefox instead:  bun ./bin/yt -b firefox`)
     } else if (v20 > 0) {
       console.warn(`  ⚠  ${v20} v20 cookies could not be decrypted — some session data may be missing`)
-    } else if (failed > 0 && decrypted === 0 && process.platform === 'win32') {
+    } else if (failed > 0 && decrypted === 0) {
       if (gcmFailedFor.has(browserName)) {
         console.warn(`  ⚠  AES-GCM auth failed — the Local State key may be wrong or cookie blobs use a different layout`)
         console.warn(`     Run with --debug for more detail`)
