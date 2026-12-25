@@ -18,42 +18,13 @@ import { decryptCookies, isEncryptedBlob } from './decrypt-cookies.js'
 //
 
 //
-// Firefox WAL-safe snapshot
+// WAL-safe snapshot
 //
-// Firefox keeps cookies.sqlite open in WAL (Write-Ahead Log) mode. In WAL mode,
-// writes land in a separate -wal sidecar file and are only checkpointed back to
-// the main database periodically — so copying the main file alone silently misses
-// recent commits. We snapshot all three files (.sqlite, -wal, -shm) together to
-// get a consistent point-in-time view before querying.
+// Browsers keep their cookie database open while running. In WAL (Write-Ahead Log)
+// mode, writes land in a -wal sidecar and are only checkpointed back to the main
+// database periodically, so copying the main file alone silently misses recent
+// commits. We snapshot the database, -wal and -shm together.
 //
-async function copyFirefoxDatabase(dbPath) {
-  const tmpDir = os.tmpdir()
-  const tag    = `${APP_NAME}-${Date.now()}`
-  const dir    = path.dirname(dbPath)
-  const base   = path.basename(dbPath, '.sqlite')
-
-  await Promise.all(
-    ['.sqlite', '.sqlite-wal', '.sqlite-shm'].map(async ext => {
-      try {
-        await fs.copyFile(
-          path.join(dir,    `${base}${ext}`),
-          path.join(tmpDir, `${tag}-${base}${ext}`)
-        )
-      } catch {}
-    })
-  )
-
-  return path.join(tmpDir, `${tag}-${base}.sqlite`)
-}
-
-async function removeTempDatabase(dbPath) {
-  const base = path.basename(dbPath, '.sqlite')
-  await Promise.all(
-    ['.sqlite', '.sqlite-wal', '.sqlite-shm'].map(ext =>
-      fs.unlink(path.join(path.dirname(dbPath), `${base}${ext}`)).catch(() => {})
-    )
-  )
-}
 
 // Windows-only: copy a file that another process has open for writing (e.g. Edge's
 // Cookies DB). fs.copyFile calls the Win32 CopyFileEx API, which opens the source
@@ -72,50 +43,40 @@ function copyFileWin32Sync(src, dst) {
     { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15_000 })
 }
 
-// WAL-safe snapshot for Chromium cookie databases.
-// Same WAL reasoning as Firefox: commits land in the -wal sidecar first and are
-// checkpointed to the main file lazily. The -shm file is the shared-memory WAL index
-// SQLite uses to navigate the sidecar. Copying all three files together is the only
-// way to get a consistent snapshot while the browser is running.
-async function copyChromiumDatabase(dbPath) {
-  const tmpDir  = os.tmpdir()
-  const tag     = `${APP_NAME}-${Date.now()}`
-  const dir     = path.dirname(dbPath)
-  const base    = path.basename(dbPath)   // e.g. 'Cookies'
-  const tmpBase = `${tag}-${base}`
-  const src     = path.join(dir, base)
-  const dst     = path.join(tmpDir, tmpBase)
+// The copy holds live session cookies and keeps the source's permissions, and the
+// OS temp directory can be shared, so it goes in a private (0700) directory.
+async function snapshotDatabase(src) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), `${APP_NAME}-`))
+  const dst = path.join(dir, path.basename(src))
 
-  // Main file must succeed — let errors propagate so the caller can report them.
-  // On Windows, if the regular copy fails because Edge holds an exclusive lock,
-  // fall back to a .NET FileStream copy with ReadWrite sharing.
   try {
-    await fs.copyFile(src, dst)
-  } catch (err) {
-    if (process.platform === 'win32' && (err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES')) {
-      copyFileWin32Sync(src.replace(/\//g, '\\'), dst.replace(/\//g, '\\'))
-    } else {
-      throw err
+    // Main file must succeed — let errors propagate so the caller can report them.
+    // On Windows, if the regular copy fails because Edge holds an exclusive lock,
+    // fall back to a .NET FileStream copy with ReadWrite sharing.
+    try {
+      await fs.copyFile(src, dst)
+    } catch (err) {
+      if (process.platform === 'win32' && (err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES')) {
+        copyFileWin32Sync(src.replace(/\//g, '\\'), dst.replace(/\//g, '\\'))
+      } else {
+        throw err
+      }
     }
-  }
 
-  // WAL and SHM files are optional (may not exist when the browser is idle).
-  await Promise.all(
-    ['-wal', '-shm'].map(suffix =>
-      fs.copyFile(path.join(dir, `${base}${suffix}`), path.join(tmpDir, `${tmpBase}${suffix}`)).catch(() => {})
+    // WAL and SHM files are optional (may not exist when the browser is idle).
+    await Promise.all(
+      ['-wal', '-shm'].map(suffix => fs.copyFile(src + suffix, dst + suffix).catch(() => {}))
     )
-  )
+  } catch (err) {
+    await removeSnapshot(dst)
+    throw err
+  }
 
   return dst
 }
 
-async function removeChromiumTempDatabase(dbPath) {
-  const base = path.basename(dbPath)
-  await Promise.all(
-    ['', '-wal', '-shm'].map(suffix =>
-      fs.unlink(path.join(path.dirname(dbPath), `${base}${suffix}`)).catch(() => {})
-    )
-  )
+async function removeSnapshot(dbPath) {
+  await fs.rm(path.dirname(dbPath), { recursive: true, force: true }).catch(() => {})
 }
 
 //
@@ -124,13 +85,15 @@ async function removeChromiumTempDatabase(dbPath) {
 // to fall back to a snapshot copy instead.
 //
 async function canQueryLive(dbPath, config) {
+  let db
   try {
-    const db = new Database(dbPath, { readonly: true })
+    db = new Database(dbPath, { readonly: true })
     db.query(getQuery(config)).all()
-    db.close()
     return true
   } catch {
     return false
+  } finally {
+    db?.close()
   }
 }
 
@@ -152,10 +115,14 @@ async function readAndDecrypt(dbPath, originalPath, method, config, profileDir, 
     )
   }
 
-  const db        = new Database(dbPath, { readonly: true })
-  const sqliteVer = db.query('select sqlite_version() as v').get()?.v ?? '?'
-  const rows      = db.query(getQuery(config)).all()
-  db.close()
+  const db = new Database(dbPath, { readonly: true })
+  let sqliteVer, rows
+  try {
+    sqliteVer = db.query('select sqlite_version() as v').get()?.v ?? '?'
+    rows      = db.query(getQuery(config)).all()
+  } finally {
+    db.close()
+  }
 
   if (rows.length === 0) {
     throw new Error(
@@ -206,18 +173,13 @@ export async function extractCookies(selected, opts) {
   const { path: dbPath, config, profile: profileDir } = selected
 
   let workingPath = dbPath
-  let isTempCopy  = false
   let method      = 'live'
 
-  if (config.alwaysCopy) {
-    workingPath = await copyFirefoxDatabase(dbPath)
-    method      = 'WAL-safe snapshot'
-    isTempCopy  = true
-  } else if (!await canQueryLive(dbPath, config)) {
+  // Firefox holds a write lock while running, so it is always snapshotted.
+  if (config.alwaysCopy || !await canQueryLive(dbPath, config)) {
     try {
-      workingPath = await copyChromiumDatabase(dbPath)
+      workingPath = await snapshotDatabase(dbPath)
       method      = 'WAL-safe snapshot'
-      isTempCopy  = true
     } catch (err) {
       if (err.code === 'EBUSY' || err.code === 'EPERM') {
         throw new Error(
@@ -232,12 +194,6 @@ export async function extractCookies(selected, opts) {
   try {
     return await readAndDecrypt(workingPath, dbPath, method, config, profileDir, opts)
   } finally {
-    if (isTempCopy) {
-      if (config.alwaysCopy) {
-        await removeTempDatabase(workingPath)
-      } else {
-        await removeChromiumTempDatabase(workingPath)
-      }
-    }
+    if (workingPath !== dbPath) await removeSnapshot(workingPath)
   }
 }
