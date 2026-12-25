@@ -148,7 +148,7 @@ ${f('    --video-url <style>', 'URL form: short (default, youtu.be) or canonical
 ${f('    --sort <order>',      'Sort: asc = newest-first (default), desc = oldest-first')}
 ${f('-q, --quiet',             'Suppress all progress output  (useful with json/yaml)')}
 ${f('-v, --verbose',           'Extra progress detail')}
-${f('    --debug',             'Full cookie dumps at each stage  (implies --verbose)')}
+${f('    --debug',             'Inspect each stage, cookie values redacted  (implies --verbose)')}
 ${f('    --dry-run',           'Scan cookies but stop before launching the browser')}
 ${f('-h, --help',              'Show this help')}
 

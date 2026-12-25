@@ -65,41 +65,30 @@ export function debugStage(label, cookies) {
   console.log(`  ${dim('└─')}`)
 }
 
+// Cookie values are live session credentials and --debug output gets pasted into
+// bug reports, so only their shape is shown. Encrypted bytes are withheld too:
+// some are encrypted with a publicly known password.
+function describeSecret(v) {
+  if (v instanceof Uint8Array) {
+    const tag   = Buffer.from(v).subarray(0, 3).toString('latin1')
+    const known = /^v\d\d$/.test(tag) ? c.ansi256(208)(tag) + ' ' : ''
+    return known + dim(`(${v.length} bytes, redacted)`)
+  }
+  const s = String(v ?? '')
+  if (!s.length) return dim('(empty)')
+  const binary = /[\x00-\x08\x0e-\x1f\x7f-\x9f\ufffd]/.test(s)
+  return dim(`(${s.length} chars, redacted)`) + (binary ? c.bred('  ← still encrypted / binary') : '')
+}
+
 export function renderCookie(cookie) {
   const indent = `  ${dim('│')}  `
   return Object.entries(cookie).map(([k, v]) => {
     const key = dim(pad(k, 16))
 
-    if (v instanceof Uint8Array || Buffer.isBuffer(v)) {
-      const buf     = Buffer.isBuffer(v) ? v : Buffer.from(v)
-      const tag     = buf.subarray(0, 3).toString('ascii')
-      // A known Chromium encryption prefix (v10/v11/v20) is shown as a labelled
-      // tag on the field line; hex rows then start from byte 3 at a fixed column.
-      const hasTag  = /^v[12]\d$/.test(tag)
-      const hexBuf  = hasTag ? buf.subarray(3) : buf
-      const contPad = `${indent}${' '.repeat(18)}`
-      const rows    = []
-
-      if (hasTag) {
-        rows.push(`${indent}${key}  ${c.ansi256(208)(tag)} ${dim('(' + buf.length + ' bytes)')}`)
-      }
-
-      for (let off = 0; off < hexBuf.length; off += 16) {
-        const row = [...hexBuf.subarray(off, off + 16)].map(b => b.toString(16).padStart(2, '0')).join(' ')
-        rows.push((!hasTag && off === 0)
-          ? `${indent}${key}  ${dim(row)}`
-          : `${contPad}${dim(row)}`)
-      }
-      return rows.join('\n')
-    }
+    if (k === 'value' || k === 'encryptedValue') return `${indent}${key}  ${describeSecret(v)}`
 
     if (typeof v === 'string') {
-      if (!v.length) return `${indent}${key}  ${dim('(empty)')}`
-      const isBinary = /[\x00-\x08\x0e-\x1f\x7f-\x9f]/.test(v)
-      const display  = v.slice(0, 72) + (v.length > 72 ? '…' : '')
-      return isBinary
-        ? `${indent}${key}  ${c.bred(display)} ${dim('← still encrypted / binary')}`
-        : `${indent}${key}  ${c.bwhite(display)}`
+      return `${indent}${key}  ${v.length ? c.bwhite(v) : dim('(empty)')}`
     }
 
     if (typeof v === 'number') {
